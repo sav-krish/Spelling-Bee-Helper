@@ -21,6 +21,7 @@
         <button data-nav="home">Practice</button>
         <button data-nav="missed">Missed <span class="pill" id="navMissed">0</span></button>
         <button data-nav="pdf">Print PDF</button>
+        <button data-nav="parent">Parent voice</button>
         <button data-nav="history">History</button>
         <button data-nav="rules">Rules</button>
       </nav>
@@ -115,14 +116,17 @@
 
           <div class="card">
             <h2>Voice</h2>
+            <p class="muted small">Each word is read by the best voice available: <strong>your own recording</strong> (see <button type="button" class="btn-inline" data-nav="parent">Parent voice</button>), then a <strong>real human recording</strong>, then the computer voice.</p>
+            <label class="check"><input type="checkbox" id="useParentChk" checked> <span>Use parent recordings (<span id="parentCount">0</span> words recorded)</span></label>
+            <label class="check"><input type="checkbox" id="useDictChk" checked> <span>Use real human recordings when available (830 words)</span></label>
             <label class="field">
-              <span>Pronouncer voice</span>
+              <span>Computer voice</span>
               <select id="voiceSel"><option value="">Loading voices…</option></select>
             </label>
             <label class="field">
-              <span>Speaking speed <output id="rateOut">0.75×</output></span>
-              <input type="range" id="rateRange" min="0.5" max="1.1" step="0.05" value="0.75">
-              <small class="muted">Slower is clearer. Each word is also said a little slower than the sentence around it.</small>
+              <span>Computer voice speed <output id="rateOut">0.9×</output></span>
+              <input type="range" id="rateRange" min="0.7" max="1.2" step="0.05" value="0.9">
+              <small class="muted">Around 0.9× sounds most natural. Use <em>Say slowly</em> during a test to hear one word slower.</small>
             </label>
             <button type="button" class="btn btn-ghost btn-sm" id="testVoiceBtn">🔊 Test voice</button>
             <p class="muted small" id="voiceWarn" hidden>Your browser has no speech voices. Try Chrome, Edge or Safari.</p>
@@ -154,7 +158,6 @@
           <button type="button" class="btn btn-tool" id="sentenceBtn"><span aria-hidden="true">💬</span> Use in a sentence</button>
           <button type="button" class="btn btn-tool" id="defBtn"><span aria-hidden="true">📖</span> Meaning</button>
           <button type="button" class="btn btn-tool" id="slowBtn"><span aria-hidden="true">🐢</span> <span id="slowLbl">Say slowly</span></button>
-          <button type="button" class="btn btn-tool" id="humanBtn" hidden><span aria-hidden="true">🎙️</span> Recorded voice</button>
         </div>
         <p class="contest-note" id="contestNote" hidden>Contest rules: the word is read once. Write your best spelling.</p>
 
@@ -270,6 +273,85 @@
         <button class="btn btn-primary btn-lg" type="submit">Download PDF</button>
         <p class="muted small" id="pdfNote"></p>
       </form>
+    </section>
+
+    <!-- ============ PARENT VOICE ============ -->
+    <section id="view-parent" class="view" hidden aria-labelledby="parentTitle">
+      <h1 id="parentTitle">Parent voice</h1>
+      <p class="muted">Record yourself saying the words. During tests, your recording plays instead of the computer voice, so every word sounds exactly the way you say it. Recordings stay on this device.</p>
+
+      <div class="card" id="parentGate">
+        <h2>For parents only</h2>
+        <p>This page shows the spelling words, so make sure the student isn't looking.</p>
+        <button class="btn btn-primary" id="parentOpen">I'm the parent — show the words</button>
+      </div>
+
+      <div id="parentMain" hidden>
+        <div class="card">
+          <div class="grid-3">
+            <label class="field">
+              <span>Grade division</span>
+              <select id="recGrade">
+                <option value="34">Grades 3–4</option>
+                <option value="56">Grades 5–6</option>
+                <option value="78">Grades 7–8</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Show</span>
+              <select id="recFilter">
+                <option value="todo">Words not recorded yet</option>
+                <option value="all">All words in list order</option>
+                <option value="done">Words I've recorded</option>
+                <option value="missed">Student's missed words</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Jump to a word</span>
+              <input type="text" id="recSearch" placeholder="Type a word…" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <p class="muted small" id="recProgress"></p>
+
+          <div class="rec-card" id="recCard">
+            <p class="eyebrow" id="recPos"></p>
+            <p class="rec-word" id="recWord"></p>
+            <p class="rec-sentence" id="recSentence"></p>
+
+            <div class="rec-row">
+              <div class="rec-label"><strong>1. The word</strong><span class="muted small">Say just the word, clearly. It plays twice in the test.</span></div>
+              <button class="btn btn-rec" id="recWordBtn" data-kind="w">● Record word</button>
+              <button class="btn btn-ghost" id="playWordBtn" data-kind="w" disabled>▶ Play</button>
+              <button class="btn btn-ghost icon" id="delWordBtn" data-kind="w" aria-label="Delete word recording" disabled>🗑</button>
+            </div>
+            <div class="rec-row">
+              <div class="rec-label"><strong>2. The sentence</strong> <span class="muted small">(optional) Read the sentence above. Otherwise the computer voice reads it.</span></div>
+              <button class="btn btn-rec" id="recSentBtn" data-kind="s">● Record sentence</button>
+              <button class="btn btn-ghost" id="playSentBtn" data-kind="s" disabled>▶ Play</button>
+              <button class="btn btn-ghost icon" id="delSentBtn" data-kind="s" aria-label="Delete sentence recording" disabled>🗑</button>
+            </div>
+            <p class="rec-status" id="recStatus" aria-live="polite">Tap <strong>Record word</strong>, say the word, then tap <strong>Stop</strong>.</p>
+
+            <div class="row space">
+              <button class="btn btn-ghost" id="recPrev">← Previous</button>
+              <button class="btn btn-primary" id="recNext">Next word →</button>
+            </div>
+            <p class="muted small center">Tip: press <kbd>R</kbd> to start or stop recording the word and <kbd>→</kbd> for the next word. Silence before and after is trimmed automatically.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Your recordings</h2>
+          <p><strong id="recTotal">0</strong> words recorded on this device.</p>
+          <p class="muted small">To use them on another phone or computer, download a backup here and load it on the other device.</p>
+          <div class="row">
+            <button class="btn btn-secondary" id="recExport">Download backup</button>
+            <label class="btn btn-ghost" for="recImport">Load backup…</label>
+            <input type="file" id="recImport" accept=".json,application/json" hidden>
+            <button class="btn btn-link danger" id="recClear">Delete all recordings</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ============ HISTORY ============ -->

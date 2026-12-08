@@ -124,13 +124,18 @@
   }
 
   // --------------------------------------------------------------- speech ---
+  // Every word is spoken by the best voice available, in this order:
+  //   1. a parent's own recording (made on the Parent voice page)
+  //   2. a real human recording from the dictionary (830 words)
+  //   3. the browser's computer voice, at a natural speed
   const synth = window.speechSynthesis || null;
   let voices = [];
   let speakToken = 0;
   let speakingNow = false;
   let audioEl = null;
-  const settings = Object.assign({ voice: '', rate: 0.75, grade: '34', count: '25', custom: 40, timer: 30, mode: 'practice', tb: false }, store.get('settings', {}));
-  if (!settings.v2) { settings.rate = 0.75; settings.v2 = true; store.set('settings', settings); } // slower default for everyone
+  const settings = Object.assign({ voice: '', rate: 0.9, grade: '34', count: '25', custom: 40, timer: 30, mode: 'practice', tb: false, useDict: true, useParent: true }, store.get('settings', {}));
+  // Very slow computer speech sounds choppy, so move everyone back to a natural speed once.
+  if (!settings.v3) { settings.rate = 0.9; settings.useDict = true; settings.useParent = true; settings.v3 = true; store.set('settings', settings); }
   const saveSettings = () => store.set('settings', settings);
 
   function voiceScore(v) {
@@ -164,70 +169,137 @@
   function stopSpeech() {
     speakToken++;
     if (synth) synth.cancel();
-    if (audioEl) { audioEl.pause(); audioEl = null; }
+    if (audioEl) { audioEl.onended = audioEl.onerror = null; audioEl.pause(); audioEl = null; }
     setSpeaking(false);
   }
-  // Speak a list of phrases with short pauses between them. Resolves when done
-  // (or after a safety timeout, in case the browser never fires "end").
-  async function speak(parts, rateMul = 1) {
+  function sayTTS(text, rate) {
+    return new Promise((resolve) => {
+      if (!synth) { resolve(); return; }
+      const u = new SpeechSynthesisUtterance(text);
+      const v = currentVoice();
+      if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-US';
+      u.rate = Math.max(0.4, Math.min(1.5, rate));
+      let done = false;
+      const finish = () => { if (!done) { done = true; clearTimeout(safety); resolve(); } };
+      const safety = setTimeout(finish, 3000 + text.length * 120 / u.rate);
+      u.onend = finish; u.onerror = finish;
+      synth.speak(u);
+    });
+  }
+  // Play a recording. Resolves true when it played, false if it couldn't load.
+  function playClip(url, rate, token) {
+    return new Promise((resolve) => {
+      const a = new Audio(url);
+      audioEl = a;
+      a.playbackRate = rate || 1;
+      a.preservesPitch = true; a.webkitPreservesPitch = true; a.mozPreservesPitch = true;
+      let done = false;
+      const finish = (ok) => { if (!done) { done = true; clearTimeout(safety); if (audioEl === a) audioEl = null; resolve(ok); } };
+      const safety = setTimeout(() => finish(false), 15000);
+      a.onended = () => finish(true);
+      a.onerror = () => finish(false);
+      a.play().catch(() => finish(false));
+      if (token !== speakToken) finish(false);
+    });
+  }
+  // parts: 'text' | { pause: ms } | { t: 'text', r: rateMultiplier } | { clip: url, r, fb: part }
+  async function speak(parts) {
     stopSpeech();
     const token = speakToken;
-    if (!synth) return;
     setSpeaking(true);
-    for (const p of [].concat(parts)) {
+    for (let p of [].concat(parts)) {
       if (token !== speakToken) return;
-      if (p && typeof p === 'object' && p.pause) { await sleep(p.pause); continue; }
       if (!p) continue;
+      if (typeof p === 'object' && p.pause) { await sleep(p.pause); continue; }
+      if (typeof p === 'object' && p.clip) {
+        const ok = await playClip(p.clip, p.r, token);
+        if (token !== speakToken) return;
+        if (ok) { await sleep(200); continue; }
+        p = p.fb; // recording failed (e.g. offline): use the computer voice
+        if (!p) continue;
+      }
       const text = typeof p === 'object' ? p.t : p;
-      const partRate = typeof p === 'object' && p.r ? p.r : 1;
-      await new Promise((resolve) => {
-        const u = new SpeechSynthesisUtterance(text);
-        const v = currentVoice();
-        if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-US';
-        u.rate = Math.max(0.3, settings.rate * rateMul * partRate);
-        let done = false;
-        const finish = () => { if (!done) { done = true; clearTimeout(safety); resolve(); } };
-        const safety = setTimeout(finish, 3000 + text.length * 120 / u.rate);
-        u.onend = finish; u.onerror = finish;
-        synth.speak(u);
-      });
+      const mul = typeof p === 'object' && p.r ? p.r : 1;
+      await sayTTS(text, settings.rate * mul);
       if (token !== speakToken) return;
-      await sleep(250);
+      await sleep(200);
     }
     if (token === speakToken) setSpeaking(false);
   }
-  function playRecording(url) {
-    stopSpeech();
-    const token = speakToken;
-    return new Promise((resolve) => {
-      audioEl = new Audio(url);
-      setSpeaking(true);
-      const end = () => { if (token === speakToken) setSpeaking(false); resolve(); };
-      audioEl.onended = end; audioEl.onerror = () => { end(); toast('Recording not available — using the voice instead.'); };
-      audioEl.play().catch(() => end());
-    });
+
+  // ------------------------------------------------- parent voice storage ---
+  // Recordings live in this browser's IndexedDB, keyed by word: "word|w" for the
+  // word itself and "word|s" for an optional sentence.
+  const voiceDB = (() => {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((res, rej) => {
+      if (!window.indexedDB) { rej(new Error('no IndexedDB')); return; }
+      const r = indexedDB.open('uilsc-voice', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('clips');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    }));
+    const run = (mode, fn) => open().then((db) => new Promise((res, rej) => {
+      const t = db.transaction('clips', mode); const req = fn(t.objectStore('clips'));
+      t.oncomplete = () => res(req ? req.result : undefined); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    }));
+    return {
+      get: (k) => run('readonly', (s) => s.get(k)),
+      put: (k, v) => run('readwrite', (s) => s.put(v, k)),
+      del: (k) => run('readwrite', (s) => s.delete(k)),
+      keys: () => run('readonly', (s) => s.getAllKeys()),
+      clear: () => run('readwrite', (s) => s.clear()),
+    };
+  })();
+  const parentKeys = new Set();
+  const clipURLs = new Map();
+  const clipKey = (d, kind) => d.w[0] + '|' + kind;
+  async function loadParentKeys() {
+    try { (await voiceDB.keys()).forEach((k) => parentKeys.add(k)); } catch (e) { /* storage unavailable */ }
+    updateParentCount();
   }
+  async function parentURL(d, kind) {
+    const k = clipKey(d, kind);
+    if (!parentKeys.has(k)) return null;
+    if (clipURLs.has(k)) return clipURLs.get(k);
+    try {
+      const rec = await voiceDB.get(k);
+      if (!rec || !rec.blob) return null;
+      const url = URL.createObjectURL(rec.blob); clipURLs.set(k, url); return url;
+    } catch (e) { return null; }
+  }
+  function forgetURL(k) { if (clipURLs.has(k)) { URL.revokeObjectURL(clipURLs.get(k)); clipURLs.delete(k); } }
+  function updateParentCount() {
+    const n = [...parentKeys].filter((k) => k.endsWith('|w')).length;
+    const el = $('#parentCount'); if (el) el.textContent = n;
+  }
+
+  async function sourcesFor(d) {
+    const pw = settings.useParent ? await parentURL(d, 'w') : null;
+    const ps = settings.useParent ? await parentURL(d, 's') : null;
+    const dict = settings.useDict && d.a ? d.a : null;
+    return { word: pw || dict, sentence: ps };
+  }
+  const NO_SRC = { word: null, sentence: null };
 
   // What the pronouncer says. Clarifiers from the list (e.g. "hare (rabbit)")
   // are always read so homonyms can't be confused, exactly as the rules require.
-  // The word itself is always said a bit slower than the rest, with short
-  // pauses around it, so every sound is clear.
-  const W = (d, r = 0.85) => ({ t: d.s + '.', r });
+  const sentenceText = (d) => d.x || (d.def ? `It means: ${d.def}` : `Please spell ${d.s}.`);
+  const WP = (src, d, r = 1) => (src.word ? { clip: src.word, r, fb: { t: d.s + '.', r: 0.92 * r } } : { t: d.s + '.', r: 0.92 * r });
+  const SP = (src, d) => (src.sentence ? { clip: src.sentence, fb: sentenceText(d) } : sentenceText(d));
   const script = {
-    intro(d, k, mode) {
-      const parts = [`Number ${k}.`, { pause: 500 }, W(d)];
-      if (d.c) parts.push({ pause: 200 }, d.c + '.');
-      if (mode === 'contest') {
-        parts.push({ pause: 500 }, d.x ? d.x : (d.def ? `It means: ${d.def}` : ''));
-      }
-      parts.push({ pause: 600 }, W(d));
+    intro(d, k, mode, src = NO_SRC) {
+      const parts = [`Number ${k}.`, { pause: 350 }, WP(src, d)];
+      if (d.c) parts.push({ pause: 150 }, d.c + '.');
+      if (mode === 'contest') parts.push({ pause: 400 }, SP(src, d));
+      parts.push({ pause: 500 }, WP(src, d));
       return parts;
     },
-    repeat: (d) => [W(d), d.c ? d.c + '.' : '', { pause: 600 }, W(d)],
-    sentence: (d) => [W(d), { pause: 400 }, d.x || (d.def ? `It means: ${d.def}` : `Please spell ${d.s}.`), { pause: 500 }, W(d)],
-    def: (d) => [W(d), { pause: 400 }, d.p ? d.p + '.' : '', d.def ? d.def : 'Sorry, no meaning is available for this word.', { pause: 500 }, W(d)],
-    // Each tap of "Say slowly" goes slower: 60%, 50%, 40%, then stays at 40%.
-    slow: (d, level) => { const r = [0.6, 0.5, 0.4][Math.min(level, 2)]; return [W(d, r), { pause: 900 }, W(d, r)]; },
+    repeat: (d, src = NO_SRC) => [WP(src, d), d.c ? d.c + '.' : '', { pause: 500 }, WP(src, d)],
+    sentence: (d, src = NO_SRC) => [WP(src, d), { pause: 350 }, SP(src, d), { pause: 450 }, WP(src, d)],
+    def: (d, src = NO_SRC) => [WP(src, d), { pause: 350 }, d.p ? d.p + '.' : '', d.def ? d.def : 'Sorry, no meaning is available for this word.', { pause: 450 }, WP(src, d)],
+    // Each tap of "Say slowly" goes slower: 75%, 62%, then 50%.
+    slow: (d, level, src = NO_SRC) => { const r = [0.75, 0.62, 0.5][Math.min(level, 2)]; return [WP(src, d, r), { pause: 800 }, WP(src, d, r)]; },
   };
 
   // ---------------------------------------------------------------- views ---
@@ -237,6 +309,12 @@
       if (!confirm('Leave the test? Your progress is saved and you can resume it later.')) return;
       leaveTest();
     }
+    if (current === 'parent' && view !== 'parent') {
+      // lock the page again and wipe the word off it so it can't leak into a test
+      stopParentRec(); stopSpeech(); parentUnlocked = false; recList = [];
+      $('#recWord').textContent = ''; $('#recSentence').textContent = ''; $('#recSearch').value = '';
+      $('#parentGate').hidden = false; $('#parentMain').hidden = true;
+    }
     current = view;
     $$('.view').forEach((v) => { v.hidden = v.id !== 'view-' + view; });
     $$('.nav button').forEach((b) => b.classList.toggle('active', b.dataset.nav === view));
@@ -244,6 +322,7 @@
     if (view === 'missed') renderMissed();
     if (view === 'history') renderHistory();
     if (view === 'pdf') renderPdf();
+    if (view === 'parent') renderParent();
     window.scrollTo(0, 0);
   }
   $$('[data-nav]').forEach((b) => b.addEventListener('click', () => show(b.dataset.nav)));
@@ -268,6 +347,7 @@
     $('#tbChk').checked = !!settings.tb;
     $('#customCount').value = settings.custom;
     $('#customCount').max = POOL[settings.grade].length;
+    $('#useParentChk').checked = settings.useParent; $('#useDictChk').checked = settings.useDict;
     $('#rateRange').value = settings.rate; $('#rateOut').textContent = settings.rate + '×';
     $('#contestChip').textContent = `Contest (${CONTEST[settings.grade][0]})`;
     $('#tbCount').textContent = CONTEST[settings.grade][1];
@@ -299,9 +379,11 @@
     settings.count = c.dataset.count; saveSettings(); renderSetup();
     if (settings.count === 'custom') $('#customCount').focus();
   });
+  $('#useParentChk').addEventListener('change', (e) => { settings.useParent = e.target.checked; saveSettings(); });
+  $('#useDictChk').addEventListener('change', (e) => { settings.useDict = e.target.checked; saveSettings(); });
   $('#voiceSel').addEventListener('change', (e) => { settings.voice = e.target.value; saveSettings(); });
   $('#rateRange').addEventListener('input', (e) => { settings.rate = parseFloat(e.target.value); $('#rateOut').textContent = settings.rate + '×'; saveSettings(); });
-  $('#testVoiceBtn').addEventListener('click', () => speak(['Hello! I will be your pronouncer today.', { pause: 400 }, 'Number one.', { pause: 500 }, { t: 'Practice.', r: 0.85 }, { pause: 600 }, { t: 'Practice.', r: 0.85 }]));
+  $('#testVoiceBtn').addEventListener('click', () => speak(['Hello! I will be your pronouncer today.', { pause: 300 }, 'Number one.', { pause: 350 }, { t: 'Practice.', r: 0.92 }, { pause: 500 }, { t: 'Practice.', r: 0.92 }]));
 
   $('#setupForm').addEventListener('submit', (e) => {
     e.preventDefault();
@@ -366,7 +448,7 @@
     $('#testRound').textContent = it.r === 'tb' ? 'Tie breaker' : (test.source === 'missed' ? 'Missed-word practice' : GRADE_NAME[test.grade] + (test.mode === 'contest' ? ' · contest rules' : ''));
     $('#progressBar').style.width = (test.idx / test.items.length) * 100 + '%';
     $('#answer').value = '';
-    $('#humanBtn').hidden = !d.a;
+    curSrc = NO_SRC;
     slowLevel = 0; $('#slowLbl').textContent = 'Say slowly';
     timerLeft = test.timer; renderTimer();
     $('#testStatus').textContent = 'Listen…';
@@ -374,7 +456,11 @@
     const parts = [];
     if (it.r === 'tb' && k === 1) parts.push('This is the tie breaker.', { pause: 500 });
     if (first && test.idx === 0) parts.unshift({ pause: 400 });
-    await speak(parts.concat(script.intro(d, k, test.mode)));
+    setSpeaking(true); // keeps the timer still while recordings load
+    const src = await sourcesFor(d);
+    if (!test || test.done || item() !== it) return;
+    curSrc = src;
+    await speak(parts.concat(script.intro(d, k, test.mode, src)));
     if (test && !test.done && item() === it) $('#testStatus').textContent = 'Your turn — type the word.';
   }
 
@@ -399,16 +485,16 @@
   $('#answer').addEventListener('paste', (e) => e.preventDefault());
   $('#answer').addEventListener('drop', (e) => e.preventDefault());
 
-  $('#repeatBtn').addEventListener('click', () => speak(script.repeat(word())));
-  $('#sentenceBtn').addEventListener('click', () => speak(script.sentence(word())));
-  $('#defBtn').addEventListener('click', () => speak(script.def(word())));
+  let curSrc = NO_SRC;
+  $('#repeatBtn').addEventListener('click', () => speak(script.repeat(word(), curSrc)));
+  $('#sentenceBtn').addEventListener('click', () => speak(script.sentence(word(), curSrc)));
+  $('#defBtn').addEventListener('click', () => speak(script.def(word(), curSrc)));
   let slowLevel = 0;
   $('#slowBtn').addEventListener('click', () => {
-    speak(script.slow(word(), slowLevel));
+    speak(script.slow(word(), slowLevel, curSrc));
     slowLevel++;
     $('#slowLbl').textContent = 'Even slower';
   });
-  $('#humanBtn').addEventListener('click', () => { const d = word(); if (d.a) playRecording(d.a); });
   $$('#helpers button').forEach((b) => b.addEventListener('click', () => setTimeout(() => $('#answer').focus({ preventScroll: true }), 50)));
 
   function pauseTest() { paused = true; stopSpeech(); $('#pauseOverlay').hidden = false; $('#resumeTestBtn').focus(); }
@@ -498,9 +584,9 @@
   }
   $('#resList').addEventListener('click', (e) => {
     const slow = e.target.closest('[data-slow]');
-    if (slow) { const d = BY_ID.get(slow.dataset.slow); speak(script.slow(d, 0)); return; }
+    if (slow) { const d = BY_ID.get(slow.dataset.slow); sourcesFor(d).then((src) => speak(script.slow(d, 0, src))); return; }
     const b = e.target.closest('[data-say]'); if (!b) return;
-    const d = BY_ID.get(b.dataset.say); speak([W(d), { pause: 400 }, d.x || '']);
+    const d = BY_ID.get(b.dataset.say); sourcesFor(d).then((src) => speak([WP(src, d), { pause: 400 }, SP(src, d)]));
   });
   $('#onlyWrong').addEventListener('change', (e) => $('#resList').parentElement.classList.toggle('only-wrong', e.target.checked));
   $('#resPracticeMissed').addEventListener('click', () => {
@@ -528,6 +614,239 @@
   $('#missStart').addEventListener('click', () => startMissed($('#missGrade').value));
   $('#missPdf').addEventListener('click', () => { show('pdf'); $('#pdfSource').value = 'missed'; $('#pdfGrade').value = $('#missGrade').value; renderPdf(); });
   $('#missClear').addEventListener('click', () => { if (confirm('Remove every word from the missed list?')) { missed.save({}); renderMissed(); } });
+
+  // --------------------------------------------------------- parent voice ---
+  const REC_MIME = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
+    .find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) || '';
+  const ALL_WORDS = new Set(DATA.map((d) => d.w[0]));
+  let parentUnlocked = false;
+  let micStream = null; let recorder = null; let recKind = null; let recTimer = null;
+  let recList = []; let recIdx = 0;
+  const recD = () => BY_ID.get(recList[recIdx]);
+  const hasClip = (d, kind) => parentKeys.has(clipKey(d, kind));
+  function recStatus(html, cls) { const el = $('#recStatus'); el.innerHTML = html; el.className = 'rec-status' + (cls ? ' ' + cls : ''); }
+
+  function stopParentRec() {
+    if (recorder && recorder.state === 'recording') { recorder.onstop = null; recorder.stop(); }
+    recorder = null; recKind = null; clearTimeout(recTimer);
+    if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+    ['w', 's'].forEach((k) => setRecBtn(k, false));
+  }
+  function renderParent() {
+    $('#parentGate').hidden = parentUnlocked;
+    $('#parentMain').hidden = !parentUnlocked;
+    if (parentUnlocked) buildRecList();
+  }
+  $('#parentOpen').addEventListener('click', () => { parentUnlocked = true; renderParent(); });
+
+  function buildRecList(keepId) {
+    const g = $('#recGrade').value; const f = $('#recFilter').value;
+    let ids = POOL[g];
+    if (f === 'todo') ids = ids.filter((id) => !hasClip(BY_ID.get(id), 'w'));
+    if (f === 'done') ids = ids.filter((id) => hasClip(BY_ID.get(id), 'w'));
+    if (f === 'missed') { const m = new Set(missed.ids(g)); ids = ids.filter((id) => m.has(id)); }
+    recList = ids.slice();
+    recIdx = keepId && recList.includes(keepId) ? recList.indexOf(keepId) : 0;
+    renderRecCard();
+  }
+  function setRecBtn(kind, on) {
+    const b = kind === 'w' ? $('#recWordBtn') : $('#recSentBtn');
+    if (!b) return;
+    b.classList.toggle('recording', on);
+    if (on) { b.textContent = '■ Stop'; return; }
+    const d = recList.length ? recD() : null;
+    const again = d && hasClip(d, kind);
+    b.textContent = kind === 'w' ? (again ? '● Re-record word' : '● Record word') : (again ? '● Re-record sentence' : '● Record sentence');
+  }
+  function renderRecCard() {
+    const g = $('#recGrade').value;
+    const done = POOL[g].filter((id) => hasClip(BY_ID.get(id), 'w')).length;
+    $('#recProgress').textContent = `${done} of ${POOL[g].length} ${GRADE_NAME[g]} words recorded.`;
+    $('#recTotal').textContent = [...parentKeys].filter((k) => k.endsWith('|w')).length;
+    const empty = recList.length === 0;
+    $$('#recCard .rec-row').forEach((r) => { r.hidden = empty; });
+    $('#recPrev').hidden = empty; $('#recNext').hidden = empty;
+    if (empty) {
+      $('#recPos').textContent = '';
+      $('#recWord').textContent = $('#recFilter').value === 'todo' ? 'All done here! 🎉' : 'No words to show';
+      $('#recSentence').textContent = 'Pick a different grade or choose "All words" to re-record any word.';
+      recStatus('');
+      return;
+    }
+    const d = recD();
+    $('#recPos').textContent = `Word ${recIdx + 1} of ${recList.length}`;
+    $('#recWord').innerHTML = esc(d.w.join(', ')) + (d.n0 ? ` <small>(${esc(d.n0)})</small>` : '');
+    $('#recSentence').textContent = '“' + d.x + '”';
+    for (const kind of ['w', 's']) {
+      const has = hasClip(d, kind);
+      $(kind === 'w' ? '#playWordBtn' : '#playSentBtn').disabled = !has;
+      $(kind === 'w' ? '#delWordBtn' : '#delSentBtn').disabled = !has;
+      setRecBtn(kind, recorder && recKind === kind);
+    }
+    $('#recPrev').disabled = recIdx === 0;
+    $('#recNext').disabled = recIdx >= recList.length - 1;
+    if (!recorder) recStatus(hasClip(d, 'w') ? 'Recorded ✓ — tap <strong>Play</strong> to check it, or re-record.' : 'Tap <strong>Record word</strong>, say the word, then tap <strong>Stop</strong>.', hasClip(d, 'w') ? 'ok' : '');
+  }
+  function moveRec(step) {
+    if (recorder) return;
+    stopSpeech();
+    recIdx = Math.max(0, Math.min(recList.length - 1, recIdx + step));
+    renderRecCard();
+  }
+  $('#recPrev').addEventListener('click', () => moveRec(-1));
+  $('#recNext').addEventListener('click', () => moveRec(1));
+  $('#recGrade').addEventListener('change', () => buildRecList());
+  $('#recFilter').addEventListener('change', () => buildRecList());
+  $('#recSearch').addEventListener('input', (e) => {
+    const q = e.target.value.trim().toLowerCase(); if (q.length < 2) return;
+    const g = $('#recGrade').value;
+    const hit = POOL[g].find((id) => BY_ID.get(id).w.some((v) => v.toLowerCase().startsWith(q)))
+      || DATA.map((d) => d.id).find((id) => BY_ID.get(id).w.some((v) => v.toLowerCase().startsWith(q)));
+    if (!hit) return;
+    $('#recGrade').value = BY_ID.get(hit).g; $('#recFilter').value = 'all';
+    buildRecList(hit);
+  });
+
+  async function playParent(d, kind) {
+    const url = await parentURL(d, kind);
+    if (url) await speak([{ clip: url }]);
+  }
+  $$('#recCard [id^=play]').forEach((b) => b.addEventListener('click', () => playParent(recD(), b.dataset.kind)));
+  $$('#recCard [id^=del]').forEach((b) => b.addEventListener('click', async () => {
+    const d = recD(); const k = clipKey(d, b.dataset.kind);
+    stopSpeech();
+    try { await voiceDB.del(k); } catch (e) { /* ignore */ }
+    parentKeys.delete(k); forgetURL(k); updateParentCount(); renderRecCard();
+    recStatus('Recording deleted.');
+  }));
+  $('#recWordBtn').addEventListener('click', () => toggleRec('w'));
+  $('#recSentBtn').addEventListener('click', () => toggleRec('s'));
+  document.addEventListener('keydown', (e) => {
+    if (current !== 'parent' || !parentUnlocked || e.target.closest('input, select, textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'r' || e.key === 'R') { e.preventDefault(); toggleRec('w'); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); moveRec(1); }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); moveRec(-1); }
+  });
+
+  async function toggleRec(kind) {
+    if (!recList.length) return;
+    if (recorder) { if (recKind === kind && recorder.state === 'recording') recorder.stop(); return; }
+    stopSpeech();
+    if (!window.MediaRecorder || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      recStatus('Recording isn\'t supported in this browser. Try Chrome, Edge or Safari.', 'err'); return;
+    }
+    try {
+      if (!micStream) micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    } catch (e) {
+      recStatus('The microphone is blocked. Allow microphone access for this site (look for the mic icon in the address bar) and try again.', 'err'); return;
+    }
+    const d = recD(); const chunks = [];
+    const rec = new MediaRecorder(micStream, REC_MIME ? { mimeType: REC_MIME } : undefined);
+    recorder = rec; recKind = kind;
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = async () => {
+      clearTimeout(recTimer);
+      recorder = null; recKind = null;
+      setRecBtn(kind, false);
+      recStatus('Saving…');
+      const raw = new Blob(chunks, { type: rec.mimeType || REC_MIME || 'audio/webm' });
+      let blob;
+      try { blob = await trimClip(raw); } catch (e) { blob = raw; }
+      if (!blob) { recStatus('I didn\'t hear anything. Check the microphone and try again a little louder.', 'err'); return; }
+      const k = clipKey(d, kind);
+      try { await voiceDB.put(k, { blob, t: Date.now() }); } catch (e) { recStatus('Couldn\'t save the recording (browser storage is full or blocked).', 'err'); return; }
+      parentKeys.add(k); forgetURL(k); updateParentCount();
+      if (recList.length && recD() === d) renderRecCard();
+      recStatus('Saved ✓ Playing it back…', 'ok');
+      await playParent(d, kind);
+      if (recList.length && recD() === d) recStatus(kind === 'w' ? 'Saved ✓ Sounds good? Tap <strong>Next word</strong>, or re-record it.' : 'Sentence saved ✓', 'ok');
+    };
+    rec.start();
+    setRecBtn(kind, true);
+    recStatus(kind === 'w' ? 'Recording… say the word, then tap <strong>Stop</strong>.' : 'Recording… read the sentence, then tap <strong>Stop</strong>.');
+    recTimer = setTimeout(() => { if (rec.state === 'recording') rec.stop(); }, kind === 'w' ? 8000 : 25000);
+  }
+
+  // Cut silence from the start and end, even out the volume, and save as a
+  // small mono WAV so it starts instantly during a test.
+  async function trimClip(blob) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return blob;
+    const ac = new AC();
+    let buf;
+    try {
+      const ab = await blob.arrayBuffer();
+      buf = await new Promise((res, rej) => { const p = ac.decodeAudioData(ab, res, rej); if (p && p.catch) p.catch(rej); });
+    } finally { if (ac.close) ac.close(); }
+    const sr = buf.sampleRate; const n = buf.length;
+    const mono = new Float32Array(n);
+    for (let c = 0; c < buf.numberOfChannels; c++) { const ch = buf.getChannelData(c); for (let i = 0; i < n; i++) mono[i] += ch[i] / buf.numberOfChannels; }
+    const win = Math.max(1, Math.floor(sr * 0.02)); const frames = Math.floor(n / win);
+    const rms = new Float32Array(frames); let peak = 0;
+    for (let f = 0; f < frames; f++) { let sum = 0; for (let i = f * win; i < (f + 1) * win; i++) sum += mono[i] * mono[i]; rms[f] = Math.sqrt(sum / win); if (rms[f] > peak) peak = rms[f]; }
+    if (peak < 0.004) return null; // silence
+    const thr = Math.max(0.008, peak * 0.1);
+    let first = 0; while (first < frames && rms[first] < thr) first++;
+    let last = frames - 1; while (last > first && rms[last] < thr) last--;
+    const start = Math.max(0, first * win - Math.floor(sr * 0.12));
+    const end = Math.min(n, (last + 1) * win + Math.floor(sr * 0.25));
+    const seg = mono.subarray(start, end);
+    let maxAbs = 0; for (let i = 0; i < seg.length; i++) maxAbs = Math.max(maxAbs, Math.abs(seg[i]));
+    const gain = maxAbs > 0 ? Math.min(6, 0.9 / maxAbs) : 1;
+    const outRate = Math.min(sr, 24000); const ratio = sr / outRate;
+    const outLen = Math.floor(seg.length / ratio);
+    const pcm = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const x = i * ratio; const i0 = Math.floor(x); const i1 = Math.min(seg.length - 1, i0 + 1); const t = x - i0;
+      const v = Math.max(-1, Math.min(1, (seg[i0] * (1 - t) + seg[i1] * t) * gain));
+      pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+    }
+    const header = new DataView(new ArrayBuffer(44));
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) header.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); header.setUint32(4, 36 + pcm.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+    header.setUint32(16, 16, true); header.setUint16(20, 1, true); header.setUint16(22, 1, true);
+    header.setUint32(24, outRate, true); header.setUint32(28, outRate * 2, true); header.setUint16(32, 2, true); header.setUint16(34, 16, true);
+    w(36, 'data'); header.setUint32(40, pcm.length * 2, true);
+    return new Blob([header, pcm.buffer], { type: 'audio/wav' });
+  }
+
+  // backup / restore so recordings can move to another device
+  const blobToB64 = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); });
+  $('#recExport').addEventListener('click', async () => {
+    const keys = await voiceDB.keys().catch(() => []);
+    if (!keys.length) { toast('No recordings yet.'); return; }
+    toast('Preparing backup…');
+    const out = { app: 'uil-spelling-coach-voice', v: 1, clips: [] };
+    for (const k of keys) { const rec = await voiceDB.get(k); if (rec && rec.blob) out.clips.push({ k, type: rec.blob.type, t: rec.t, data: await blobToB64(rec.blob) }); }
+    const url = URL.createObjectURL(new Blob([JSON.stringify(out)], { type: 'application/json' }));
+    const a = document.createElement('a'); a.href = url; a.download = `spelling-parent-voice-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+  });
+  $('#recImport').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0]; e.target.value = '';
+    if (!file) return;
+    let data;
+    try { data = JSON.parse(await file.text()); } catch (err) { toast('That file isn\'t a voice backup.'); return; }
+    if (!data || data.app !== 'uil-spelling-coach-voice' || !Array.isArray(data.clips)) { toast('That file isn\'t a voice backup.'); return; }
+    let n = 0;
+    for (const c of data.clips) {
+      const m = typeof c.k === 'string' && c.k.match(/^(.*)\|(w|s)$/);
+      if (!m || !ALL_WORDS.has(m[1]) || typeof c.data !== 'string' || !/^audio\//.test(c.type || '')) continue;
+      try {
+        const bin = atob(c.data); const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        await voiceDB.put(c.k, { blob: new Blob([bytes], { type: c.type }), t: c.t || Date.now() });
+        parentKeys.add(c.k); forgetURL(c.k); n++;
+      } catch (err) { /* skip bad clip */ }
+    }
+    updateParentCount(); renderParent();
+    toast(`Loaded ${n} recording${n === 1 ? '' : 's'}.`);
+  });
+  $('#recClear').addEventListener('click', async () => {
+    if (!confirm('Delete every parent recording on this device? This can\'t be undone.')) return;
+    try { await voiceDB.clear(); } catch (e) { /* ignore */ }
+    [...parentKeys].forEach(forgetURL); parentKeys.clear(); updateParentCount(); renderParent();
+  });
 
   // -------------------------------------------------------------- history ---
   function renderHistory() {
@@ -691,5 +1010,6 @@
   } else loadVoices();
   // expose a tiny hook for automated tests (contains no answers)
   window.__uilsc = { pools: { '34': POOL['34'].length, '56': POOL['56'].length, '78': POOL['78'].length } };
+  loadParentKeys();
   show('home');
 })();
